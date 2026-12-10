@@ -170,6 +170,7 @@ def parse_openapi(spec_path: str | Path) -> tuple[dict[str, Any], list[RawOperat
         raise ValueError(f"Not a valid OpenAPI 3.x document (missing 'paths'): {p}")
 
     components = (raw.get("components") or {}).get("schemas") or {}
+    comp_params = (raw.get("components") or {}).get("parameters") or {}
     ops: list[RawOperation] = []
 
     for route, path_item in (raw.get("paths") or {}).items():
@@ -187,7 +188,12 @@ def parse_openapi(spec_path: str | Path) -> tuple[dict[str, Any], list[RawOperat
             path_params: list[str] = []
             query_params: list[str] = []
 
-            for param in shared_params + list(op.get("parameters") or []):
+            for raw_param in shared_params + list(op.get("parameters") or []):
+                if not isinstance(raw_param, dict):
+                    continue
+                param = raw_param
+                if "$ref" in raw_param and isinstance(raw_param["$ref"], str) and raw_param["$ref"].startswith("#/components/parameters/"):
+                    param = comp_params.get(raw_param["$ref"].split("/")[-1], {})
                 if not isinstance(param, dict) or "name" not in param:
                     continue
                 pname = str(param["name"])

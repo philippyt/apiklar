@@ -312,17 +312,32 @@ def generate_benchmark_tasks(polished: PolishResult, fixtures: dict[str, Any]) -
             rows = cols.get(col) or []
             id_arg = h.get("id_arg", "id")
             id_field = h.get("id_field", "id")
+            req_keys = list((t.input_schema or {}).get("required") or [])
+            props = (t.input_schema or {}).get("properties") or {}
             for ri, split in ((0, "train"), (1, "eval")):
                 if ri >= len(rows):
                     continue
                 val = rows[ri].get(id_field)
                 if val is None:
                     continue
+                call_args: dict[str, Any] = {id_arg: val}
+                for rk in req_keys:
+                    if rk not in call_args:
+                        ps = props.get(rk) or {}
+                        if "enum" in ps and ps["enum"]:
+                            call_args[rk] = ps["enum"][ri % len(ps["enum"])]
+                        elif ps.get("type") == "integer":
+                            call_args[rk] = 10 + ri
+                        elif ps.get("type") == "number":
+                            call_args[rk] = 10.5 + ri
+                        else:
+                            call_args[rk] = f"val_{ri + 1}"
                 label = t.name.removeprefix("get_").replace("_", " ")
-                prompt = f"Vis detaljene for {label} der {id_arg} er {val}."
+                extra = ", ".join(f"{k}={v}" for k, v in call_args.items())
+                prompt = f"Vis detaljene for {label} ({extra})."
                 add_verified_task(
-                    split, prompt, [t.name], [{"name": t.name, "arguments": {id_arg: val}}],
-                    expected_args={t.name: {id_arg: val}}, forbidden=sib_map.get(t.name, []),
+                    split, prompt, [t.name], [{"name": t.name, "arguments": call_args}],
+                    expected_args={t.name: call_args}, forbidden=sib_map.get(t.name, []),
                     category="sibling_confusion",
                 )
             continue
