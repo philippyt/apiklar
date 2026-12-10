@@ -76,7 +76,7 @@ def init_workspace(spec_path: str | Path, out_dir: str | Path, keep_resources: l
         "",
         "# 2. Score any model (OpenAI, OpenRouter, Ollama, vLLM, or local HF)",
         f"apiklar eval {out} --backend mock",
-        f"apiklar eval {out} --backend openai --model gpt-4o-mini",
+        f"apiklar eval {out} --backend openai --model gpt-5.6-luna",
         "",
         "# 3. Optional: train a private local Nordic/open-weights LoRA adapter (1 GPU)",
         f"apiklar train {out} --policy-model /path/to/model --output-dir {out / 'runs' / 'local'}",
@@ -115,7 +115,7 @@ def main(argv: list[str] | None = None) -> None:
     p_eval = sub.add_parser("eval", help="Evaluate any model against the workspace fake sandbox")
     p_eval.add_argument("workspace")
     p_eval.add_argument("--backend", choices=["mock", "openai", "local"], default="mock")
-    p_eval.add_argument("--model", default="gpt-4o-mini")
+    p_eval.add_argument("--model", default="gpt-5.6-luna")
     p_eval.add_argument("--base-url", default="https://api.openai.com/v1")
     p_eval.add_argument("--api-key-env", default="OPENAI_API_KEY")
     p_eval.add_argument("--adapter", default=None, help="Optional LoRA adapter dir for --backend local")

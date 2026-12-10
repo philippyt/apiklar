@@ -33,8 +33,8 @@ API_BASE_URL=https://api.example.com API_HEADERS='{"Authorization":"Bearer ..."}
 
 # 4. Evaluate a model (or compare any two eval runs with a cloud or local judge)
 uv run apiklar eval ./my-api --backend mock
-uv run apiklar eval ./my-api --backend openai --model gpt-4o-mini --base-url https://api.openai.com/v1
-uv run apiklar audit ./my-api --base-eval ./my-api/eval_a.json --trained-eval ./my-api/eval_b.json --backend openai --auditor-model gpt-4o-mini
+uv run apiklar eval ./my-api --backend openai --model gpt-5.6-luna --base-url https://api.openai.com/v1
+uv run apiklar audit ./my-api --base-eval ./my-api/eval_a.json --trained-eval ./my-api/eval_b.json --backend openai --auditor-model gpt-5.6-luna
 
 # 5. Optional: train a local LoRA adapter on 1 GPU and run a local audit
 pip install -e ".[train]"
