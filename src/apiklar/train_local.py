@@ -20,9 +20,9 @@ from .verify import run_anti_goodhart_gate, score_trajectory
 class LocalTrainConfig:
     policy_model: str
     output_dir: str
-    sft_epochs: int = 2
-    sft_lr: float = 1e-4
-    grpo_steps: int = 20
+    sft_epochs: int = 1
+    sft_lr: float = 5e-5
+    grpo_steps: int = 12
     group_size: int = 4
     prompts_per_step: int = 2
     max_new_tokens: int = 220
@@ -70,8 +70,9 @@ def _masked_logprobs(model: Any, full_ids: Any, asst_mask: Any) -> Any:
 
 
 def _build_gold_sft_sequence(tok: Any, tools: list[ToolSpec], fixtures: dict[str, Any], task: TaskItem) -> tuple[list[int], list[int]] | None:
+    """Build assistant-masked SFT sequence over ONLY <tool_call> turns (preserving natural base reply style)."""
     calls = list(task.metadata.get("reference_calls") or [])
-    if not calls or not task.reference:
+    if not calls:
         return None
     sb = StatefulSandbox(tools, fixtures)
     cur_ids = tok.encode(_render_init_prompt(tok, tools, task.prompt), add_special_tokens=False)
@@ -86,13 +87,11 @@ def _build_gold_sft_sequence(tok: Any, tools: list[ToolSpec], fixtures: dict[str
         c_ids = tok.encode(call_txt, add_special_tokens=False) + eos
         cur_ids.extend(c_ids)
         cur_mask.extend([1] * len(c_ids))
-        obs_ids = tok.encode(_obs_suffix([st.result], ended_with_eos=True), add_special_tokens=False)
-        cur_ids.extend(obs_ids)
-        cur_mask.extend([0] * len(obs_ids))
+        if i < len(calls):
+            obs_ids = tok.encode(_obs_suffix([st.result], ended_with_eos=True), add_special_tokens=False)
+            cur_ids.extend(obs_ids)
+            cur_mask.extend([0] * len(obs_ids))
 
-    ans_ids = tok.encode(task.reference, add_special_tokens=False) + eos
-    cur_ids.extend(ans_ids)
-    cur_mask.extend([1] * len(ans_ids))
     return cur_ids, cur_mask
 
 
