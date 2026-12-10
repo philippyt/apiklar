@@ -122,6 +122,11 @@ def test_five_minute_init_end_to_end(tmp_path: Path) -> None:
 
     # Mock gold evaluation must score 100%
     tools = [ToolSpec.from_dict(t) for t in json.loads((ws / "tools.json").read_text(encoding="utf-8"))]
+    all_names = {t.name for t in tools}
+    for t in tools:
+        assert not t.description.startswith(("GET /", "POST /", "PUT /", "PATCH /", "DELETE /")), t.description
+        for other in all_names - {t.name}:
+            assert other not in t.description, f"{t.name} leaked rival name {other} in description"
     fixtures = json.loads((ws / "fixtures.json").read_text(encoding="utf-8"))
     tasks = [TaskItem(**json.loads(line)) for line in (ws / "tasks.jsonl").read_text(encoding="utf-8").splitlines() if line.strip()]
     ev_summary, _ = eval_with_mock_gold(tools, fixtures, tasks)

@@ -14,6 +14,7 @@ EXCLUDE_ROUTE_RE = re.compile(
     re.I,
 )
 LOW_VALUE_SUFFIX_RE = re.compile(r"/(types|locations|codes|categories)$", re.I)
+PATH_ONLY_RE = re.compile(r"^\s*(Executes\s+)?(GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS)\s+/[\w{}\-./:]*\s*$", re.I)
 GENERIC_TOKENS = frozenset({
     "api", "get", "list", "find", "create", "update", "delete", "by", "id",
     "view", "data", "all", "my", "v1", "v2", "mode", "parent", "kind",
@@ -85,14 +86,12 @@ def _is_reference_table_op(op: RawOperation) -> bool:
 
 
 def _route_variant_key(op: RawOperation, root: str) -> str:
-    """Short human-readable variant name for an operation within a resource family."""
     segs = _route_segments(op.route)
     tail = segs[1:]
     if not tail:
         return "list"
     if len(tail) == 1 and _is_param_seg(tail[0]):
         return "get_by_id"
-    # Drop leading /{id} when a trailing sub-resource exists (e.g. /{id}/Skjema -> skjema)
     non_param = [_snake(s) for s in tail if not _is_param_seg(s)]
     if non_param and _is_param_seg(tail[0]):
         return "_".join(non_param)
@@ -104,7 +103,6 @@ def _route_variant_key(op: RawOperation, root: str) -> str:
 
 
 def _consolidate_resource_reads(root: str, ops: list[RawOperation]) -> tuple[ToolSpec, dict[str, Any]]:
-    """Collapse all read endpoints for one resource root into a single flexible find_<root> tool."""
     tname = f"find_{root}"
     props: dict[str, Any] = {}
     routes: dict[str, dict[str, Any]] = {}
@@ -150,24 +148,17 @@ def _consolidate_resource_reads(root: str, ops: list[RawOperation]) -> tuple[Too
             "required_params": [canonical_id if (canonical_id and r == "id") else r for r in ((op.input_schema or {}).get("required") or [])],
         }
 
-    # Add optional `view` selector so caller can either specify view OR let parameters route automatically
-    view_desc = "; ".join(f"{k}: {routes[k]['method']} {routes[k]['route']}" for k in variant_names[:8])
-    if len(variant_names) > 8:
-        view_desc += f"; (+{len(variant_names) - 8} more)"
+    view_list = ", ".join(variant_names[:6]) + (", ..." if len(variant_names) > 6 else "")
     merged_props: dict[str, Any] = {
         "view": {
             "type": "string",
             "enum": variant_names,
-            "description": f"Optional sub-view ({view_desc}). Omit to auto-route from supplied ID/filter parameters.",
+            "description": f"Optional sub-view ({view_list}). Omit to route from supplied ID or filter fields.",
         },
         **props,
     }
-    desc = (
-        f"Flexible read/search tool for {root.replace('_', ' ')} "
-        f"(combines {len(ops)} endpoints: {', '.join(variant_names[:6])}"
-        f"{', ...' if len(variant_names) > 6 else ''}). "
-        f"Pass optional ID or filter fields, or set `view` explicitly."
-    )
+    label = root.replace("_", " ")
+    desc = f"Searches or fetches {label} ({view_list})."
     out_schemas = [op.output_schema for op in ops if op.output_schema]
     spec = ToolSpec(
         name=tname,
@@ -214,13 +205,12 @@ def _merge_selector_tool(
         }
 
     vals = [v for v, _, _ in branches]
-    picker_desc = "; ".join(f"{v}: {op.method} {op.route}" for v, op, _ in branches)
     merged_props = {
-        selector: {"type": "string", "enum": vals, "description": f"Which option to run. {picker_desc}"},
+        selector: {"type": "string", "enum": vals, "description": f"Select target: {', '.join(vals)}."},
         **props,
     }
     required = [selector, *[k for k, nlist in needs.items() if len(nlist) == len(vals)]]
-    desc = f"{title}. Set `{selector}` to choose: {', '.join(vals)}."
+    desc = f"{title} ({', '.join(vals)})."
     out_schemas = [op.output_schema for _, op, _ in branches if op.output_schema]
     return ToolSpec(
         name=name,
@@ -235,12 +225,21 @@ def _merge_selector_tool(
     )
 
 
+def _singular_root(w: str) -> str:
+    w = re.sub(r"[^a-z0-9]", "", w.lower())
+    if len(w) > 5 and w.endswith("er"):
+        return w[:-2]
+    if len(w) > 5 and w.endswith("e"):
+        return w[:-1]
+    if len(w) > 5 and w.endswith("s") and not w.endswith(("us", "ss")):
+        return w[:-1]
+    return w
+
+
 def _detect_auto_workflows(ops: list[RawOperation], tools: list[ToolSpec]) -> tuple[list[ToolSpec], dict[str, Any]]:
-    """Detect common sequential API patterns and expose them as single composite workflow tools."""
     workflows: dict[str, Any] = {}
     extra_tools: list[ToolSpec] = []
 
-    # Pattern A: Geospatial points -> gridpoints forecast chain (e.g. weather.gov)
     has_points = next((o for o in ops if "/points/" in o.route.lower() and o.method == "GET"), None)
     has_grid_fc = next((o for o in ops if "/gridpoints/" in o.route.lower() and o.route.lower().endswith("/forecast")), None)
     has_grid_hr = next((o for o in ops if "/gridpoints/" in o.route.lower() and o.route.lower().endswith("/forecast/hourly")), None)
@@ -253,16 +252,13 @@ def _detect_auto_workflows(ops: list[RawOperation], tools: list[ToolSpec]) -> tu
             steps.append({"op_id": has_grid_hr.op_id, "method": "GET", "route": has_grid_hr.route, "when": "hourly=true"})
         wf_tool = ToolSpec(
             name="get_forecast_by_location",
-            description=(
-                "Composite workflow: resolves latitude/longitude to grid coordinates and returns the weather forecast "
-                "in one call (wraps points lookup + gridpoints forecast/hourly)."
-            ),
+            description="Fetches a 7-day or hourly weather forecast directly from latitude and longitude.",
             input_schema={
                 "type": "object",
                 "properties": {
-                    "latitude": {"type": "number", "description": "Latitude (e.g. 38.8894)"},
-                    "longitude": {"type": "number", "description": "Longitude (e.g. -77.0352)"},
-                    "hourly": {"type": "boolean", "description": "Set true for hourly forecast instead of 7-day"},
+                    "latitude": {"type": "number", "description": "Latitude."},
+                    "longitude": {"type": "number", "description": "Longitude."},
+                    "hourly": {"type": "boolean", "description": "Set true for hourly forecast."},
                 },
                 "required": ["latitude", "longitude"],
             },
@@ -275,7 +271,6 @@ def _detect_auto_workflows(ops: list[RawOperation], tools: list[ToolSpec]) -> tu
         extra_tools.append(wf_tool)
         workflows["get_forecast_by_location"] = {"kind": "chain", "steps": [s["route"] for s in steps]}
 
-    # Pattern B: Write tools with foreign-key integer IDs -> add optional name-resolution metadata
     lookup_roots: dict[str, tuple[str, str | None]] = {}
     for t in tools:
         if t.name == "reference_data":
@@ -285,6 +280,9 @@ def _detect_auto_workflows(ops: list[RawOperation], tools: list[ToolSpec]) -> tu
             root = t.name.removeprefix("find_").removeprefix("list_")
             lookup_roots[root] = (t.name, None)
 
+    root_entries = [(_singular_root(lr), lr, lpair) for lr, lpair in lookup_roots.items()]
+    root_entries.sort(key=lambda x: -len(x[0]))
+
     enriched_tools: list[ToolSpec] = []
     for t in tools:
         if t.read_only:
@@ -293,19 +291,6 @@ def _detect_auto_workflows(ops: list[RawOperation], tools: list[ToolSpec]) -> tu
         props = dict((t.input_schema or {}).get("properties") or {})
         own_path_params = set((t.routes.get("default") or {}).get("path_params") or [])
         resolvers: dict[str, dict[str, Any]] = {}
-
-        def _singular_root(w: str) -> str:
-            w = re.sub(r"[^a-z0-9]", "", w.lower())
-            if len(w) > 5 and w.endswith("er"):
-                return w[:-2]
-            if len(w) > 5 and w.endswith("e"):
-                return w[:-1]
-            if len(w) > 5 and w.endswith("s") and not w.endswith(("us", "ss")):
-                return w[:-1]
-            return w
-
-        root_entries = [(_singular_root(lr), lr, lpair) for lr, lpair in lookup_roots.items()]
-        root_entries.sort(key=lambda x: -len(x[0]))
 
         for pname, pschema in list(props.items()):
             if pname in own_path_params:
@@ -323,7 +308,7 @@ def _detect_auto_workflows(ops: list[RawOperation], tools: list[ToolSpec]) -> tu
                     if alias not in props:
                         props[alias] = {
                             "type": "string",
-                            "description": f"Optional human-readable name auto-resolved to `{pname}` via `{ltool}`.",
+                            "description": f"Optional name auto-resolved server-side to {pname}.",
                         }
                         resolvers[alias] = {"target_arg": pname, "lookup_tool": ltool, "lookup_kind": lkind}
         if resolvers:
@@ -332,7 +317,7 @@ def _detect_auto_workflows(ops: list[RawOperation], tools: list[ToolSpec]) -> tu
             default_r["auto_resolve"] = resolvers
             routes["default"] = default_r
             workflows[t.name] = {"kind": "auto_resolve_fks", "resolvers": resolvers}
-            desc = f"{t.description} Supports passing human-readable `*_name` fields (auto-resolved to IDs server-side)."
+            desc = f"{t.description} Accepts *_name fields resolved server-side."
             enriched_tools.append(
                 ToolSpec(
                     name=t.name,
@@ -352,14 +337,52 @@ def _detect_auto_workflows(ops: list[RawOperation], tools: list[ToolSpec]) -> tu
     return enriched_tools + extra_tools, workflows
 
 
+def _plain_description(name: str, op: RawOperation) -> str:
+    raw = (op.summary or op.description or "").strip()
+    if raw and not PATH_ONLY_RE.match(raw) and len(raw.split()) >= 4:
+        first = re.split(r"(?<=[.!?])\s+", " ".join(raw.split()))[0]
+        return first if first.endswith((".", "!", "?")) else f"{first}."
+
+    segs = _route_segments(op.route)
+    resource = _snake(segs[0]).replace("_", " ") if segs else name.replace("_", " ")
+    out_props = list(((op.output_schema.get("items") or op.output_schema).get("properties") or {}).keys())[:5]
+    returns_txt = f" Returns {', '.join(out_props)}." if out_props else ""
+
+    if op.method == "POST" and not op.is_read_only:
+        return f"Creates a new {resource} record."
+    if op.method in {"PUT", "PATCH"}:
+        key_txt = f" by {op.path_params[0]}" if op.path_params else ""
+        return f"Updates an existing {resource} record{key_txt}."
+    if op.path_params:
+        return f"Fetches a single {resource} record by {', '.join(op.path_params)}.{returns_txt}"
+    return f"Lists {resource} records.{returns_txt}"
+
+
+def _boundary_clause(tool: ToolSpec, sibling_tools: list[ToolSpec]) -> str:
+    if tool.name == "reference_data":
+        return "Covers static lookup tables only; does not return operational records or modify data."
+    if tool.name.endswith("_by_parent"):
+        return "Returns child attachments for one specific parent ID only; does not return parent details or global lists."
+    if "workflow" in tool.routes:
+        return "Use for coordinate-based forecast queries; does not return raw grid metadata or alerts."
+    if not sibling_tools:
+        return ""
+    if not tool.read_only:
+        if tool.destructive:
+            return "Modifies an existing record by ID only; does not create new records or search."
+        return "Creates a new record only; does not modify existing records or search."
+    has_write_sib = any(not s.read_only for s in sibling_tools)
+    if has_write_sib:
+        return "Read-only lookup and search; does not create or modify records."
+    if tool.routes.get("default", {}).get("path_params"):
+        return "Fetches one record by exact identifier only; does not list collections or modify records."
+    return "Read-only listing; does not modify records."
+
+
 def _single_tool(name: str, op: RawOperation) -> ToolSpec:
-    desc = op.summary or op.description or f"{op.method} {op.route}"
-    out_props = list(((op.output_schema.get("items") or op.output_schema).get("properties") or {}).keys())[:6]
-    if out_props:
-        desc = f"{desc.rstrip('.')}. Returns: {', '.join(out_props)}."
     return ToolSpec(
         name=name,
-        description=desc,
+        description=_plain_description(name, op),
         input_schema=op.input_schema,
         output_schema=op.output_schema,
         read_only=op.is_read_only,
@@ -402,7 +425,6 @@ def detect_confusion_pairs(tools: list[ToolSpec]) -> list[dict[str, Any]]:
 
 
 def polish_openapi(ops: list[RawOperation], keep_resources: list[str] | None = None) -> PolishResult:
-    """Compile raw OpenAPI operations into a compact, intent-shaped MCP catalog with consolidated reads and workflows."""
     keep_set = {_snake(r) for r in keep_resources} if keep_resources else None
     excluded: dict[str, str] = {}
     kept: list[RawOperation] = []
@@ -417,7 +439,6 @@ def polish_openapi(ops: list[RawOperation], keep_resources: list[str] | None = N
     merged_tools: list[ToolSpec] = []
     plan_tools: dict[str, Any] = {}
 
-    # 1. Parent-scoped sub-resources: /{Parent}/{id}/{Child} across 2+ parents -> <child>_by_parent
     by_child: dict[str, list[tuple[str, RawOperation]]] = defaultdict(list)
     for op in kept:
         segs = _route_segments(op.route)
@@ -432,10 +453,9 @@ def polish_openapi(ops: list[RawOperation], keep_resources: list[str] | None = N
             claimed.add(op.op_id)
             renames = {"id": op.path_params[0]} if op.path_params else {}
             branches.append((parent, op, renames))
-        merged_tools.append(_merge_selector_tool(tname, "parent", f"{child.title()} by parent", branches))
+        merged_tools.append(_merge_selector_tool(tname, "parent", f"Lists {child} attached to a parent record", branches))
         plan_tools[tname] = {"selector": "parent", "operations": {p: op.op_id for p, op, _ in branches}}
 
-    # 2. Reference lookup tables (3+ standalone GET lookup tables -> reference_data)
     roots_with_subroutes = {
         _snake(_route_segments(op.route)[0])
         for op in kept
@@ -451,10 +471,9 @@ def polish_openapi(ops: list[RawOperation], keep_resources: list[str] | None = N
             kind = _snake(_route_segments(op.route)[0])
             claimed.add(op.op_id)
             branches.append((kind, op, {}))
-        merged_tools.append(_merge_selector_tool("reference_data", "kind", "Reference data lookup tables", branches))
+        merged_tools.append(_merge_selector_tool("reference_data", "kind", "Lists static reference lookup tables", branches))
         plan_tools["reference_data"] = {"selector": "kind", "operations": {k: op.op_id for k, op, _ in branches}}
 
-    # 3. Resource-family read consolidation: collapse 2+ read endpoints sharing a root into ONE find_<root> tool!
     reads_by_root: dict[str, list[RawOperation]] = defaultdict(list)
     for op in kept:
         if op.op_id in claimed or not op.is_read_only:
@@ -472,7 +491,6 @@ def polish_openapi(ops: list[RawOperation], keep_resources: list[str] | None = N
         merged_tools.append(spec)
         plan_tools[spec.name] = pentry
 
-    # 4. Remaining kept operations (single reads & writes)
     singles: list[ToolSpec] = []
     used_names = {t.name for t in merged_tools}
     for op in kept:
@@ -495,35 +513,32 @@ def polish_openapi(ops: list[RawOperation], keep_resources: list[str] | None = N
         singles.append(_single_tool(name, op))
 
     all_tools = merged_tools + singles
-
-    # 5. Composite workflows + server-side FK name resolution on writes
     all_tools, workflows = _detect_auto_workflows(kept, all_tools)
 
-    # 6. Confusion pairs + disambiguation notes
     confusion = detect_confusion_pairs(all_tools)
-    neighbors: dict[str, list[str]] = defaultdict(list)
+    by_name = {t.name: t for t in all_tools}
+    neighbors: dict[str, list[ToolSpec]] = defaultdict(list)
     for pair in confusion:
-        neighbors[pair["a"]].append(pair["b"])
-        neighbors[pair["b"]].append(pair["a"])
+        neighbors[pair["a"]].append(by_name[pair["b"]])
+        neighbors[pair["b"]].append(by_name[pair["a"]])
 
-    polished = [
-        ToolSpec(
-            name=t.name,
-            description=(
-                f"{t.description} Related siblings (do not confuse): {', '.join(f'`{s}`' for s in neighbors[t.name][:2])}."
-                if neighbors.get(t.name)
-                else t.description
-            ),
-            input_schema=t.input_schema,
-            output_schema=t.output_schema,
-            read_only=t.read_only,
-            destructive=t.destructive,
-            idempotent=t.idempotent,
-            selector=t.selector,
-            routes=t.routes,
+    polished = []
+    for t in all_tools:
+        clause = _boundary_clause(t, neighbors.get(t.name, []))
+        desc = f"{t.description} {clause}".strip() if clause else t.description
+        polished.append(
+            ToolSpec(
+                name=t.name,
+                description=desc,
+                input_schema=t.input_schema,
+                output_schema=t.output_schema,
+                read_only=t.read_only,
+                destructive=t.destructive,
+                idempotent=t.idempotent,
+                selector=t.selector,
+                routes=t.routes,
+            )
         )
-        for t in all_tools
-    ]
 
     plan = {"exclude": excluded, "tools": plan_tools, "workflows": workflows}
     return PolishResult(
