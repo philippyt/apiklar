@@ -3,7 +3,6 @@ from __future__ import annotations
 import json
 import math
 import random
-import re
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -342,81 +341,3 @@ def run_sft_then_grpo(
     (out_dir / "train_report.json").write_text(json.dumps(report, indent=2, ensure_ascii=False), encoding="utf-8")
     print(f"[TRAINED EVAL] {trained_eval} | DELTA={report['delta_vs_base']}", flush=True)
     return report
-
-
-def run_independent_audit(
-    tasks: list[TaskItem],
-    base_eval_path: str | Path,
-    trained_eval_path: str | Path,
-    auditor_model: str,
-    out_path: str | Path | None = None,
-) -> dict[str, Any]:
-    """Position-debiased AB/BA independent audit over executed tool traces + final answers."""
-    import torch
-    from transformers import AutoModelForCausalLM, AutoTokenizer
-
-    b_by = {r["task_id"]: r for r in json.loads(Path(base_eval_path).read_text(encoding="utf-8"))["records"]}
-    t_by = {r["task_id"]: r for r in json.loads(Path(trained_eval_path).read_text(encoding="utf-8"))["records"]}
-    task_by = {t.id: t for t in tasks}
-
-    tok = AutoTokenizer.from_pretrained(auditor_model)
-    model = AutoModelForCausalLM.from_pretrained(auditor_model, dtype=torch.bfloat16, attn_implementation="sdpa", device_map="cuda")
-    model.eval()
-
-    def fmt(rec: dict[str, Any]) -> str:
-        lines = ["VERKTØYKALL:"] + [
-            f"  - T{s['turn']} {s['name']}({json.dumps(s['arguments'], ensure_ascii=False)}) -> ok={s['ok']} {json.dumps(s['result'], ensure_ascii=False)[:220]}"
-            for s in (rec.get("tool_trace") or [])
-        ]
-        if len(lines) == 1:
-            lines.append("  (ingen)")
-        lines.append(f"ENDELIG SVAR:\n{rec.get('response', '')}")
-        return "\n".join(lines)
-
-    def judge(tid: str, ca: str, cb: str) -> str:
-        t = task_by[tid]
-        prompt = (
-            "Du er en streng uavhengig evaluator. Sammenlign Kandidat A og B mot oppgaven og forventet verktøy.\n"
-            f"OPPGAVE: {t.prompt}\nFORVENTET VERKTØY: {t.metadata.get('target_tools')}\n"
-            f"FORVENTEDE ARGUMENTER: {t.metadata.get('expected_args')}\n"
-            f"FORBUDTE FORVEKSLINGSVERKTØY: {t.metadata.get('forbidden_tools')}\n\n"
-            f"KANDIDAT A:\n{ca}\n\nKANDIDAT B:\n{cb}\n\nSvar kun med ett ord: A, B eller TIE."
-        )
-        msgs = [{"role": "user", "content": prompt}]
-        try:
-            s = tok.apply_chat_template(msgs, tokenize=False, add_generation_prompt=True, enable_thinking=False)
-        except TypeError:
-            s = tok.apply_chat_template(msgs, tokenize=False, add_generation_prompt=True)
-        enc = tok(s, return_tensors="pt", add_special_tokens=False).to("cuda")
-        with torch.no_grad():
-            gen = model.generate(**enc, max_new_tokens=16, do_sample=False, pad_token_id=tok.eos_token_id)
-        m = re.search(r"\b(TIE|A|B)\b", tok.decode(gen[0][enc.input_ids.shape[1] :], skip_special_tokens=True).upper())
-        return m.group(1) if m else "TIE"
-
-    w_tr = w_ba = ties = 0
-    items = []
-    for tid, tr in t_by.items():
-        if tid not in b_by:
-            continue
-        ab, ba = judge(tid, fmt(b_by[tid]), fmt(tr)), judge(tid, fmt(tr), fmt(b_by[tid]))
-        if ab == "B" and ba == "A":
-            v, w_tr = "trained", w_tr + 1
-        elif ab == "A" and ba == "B":
-            v, w_ba = "base", w_ba + 1
-        else:
-            v, ties = "tie", ties + 1
-        items.append({"task_id": tid, "ab": ab, "ba": ba, "verdict": v})
-
-    res = {
-        "auditor_model": auditor_model,
-        "n": len(items),
-        "trained_wins": w_tr,
-        "base_wins": w_ba,
-        "ties": ties,
-        "trained_win_rate_excl_ties": round(w_tr / max(w_tr + w_ba, 1), 4),
-        "goodhart_warning": w_ba > w_tr,
-        "items": items,
-    }
-    if out_path:
-        Path(out_path).write_text(json.dumps(res, indent=2, ensure_ascii=False), encoding="utf-8")
-    return res

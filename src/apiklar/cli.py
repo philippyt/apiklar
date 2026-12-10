@@ -7,6 +7,7 @@ from typing import Any
 
 import yaml
 
+from .audit import run_pairwise_audit
 from .autogen import generate_benchmark_tasks, generate_sandbox_fixtures
 from .eval_runner import eval_with_mock_gold, eval_with_openai_api, write_scorecard
 from .polish import polish_openapi
@@ -130,11 +131,14 @@ def main(argv: list[str] | None = None) -> None:
     p_train.add_argument("--sft-lr", type=float, default=5e-5)
     p_train.add_argument("--grpo-lr", type=float, default=2e-5)
 
-    p_audit = sub.add_parser("audit", help="Independent AB/BA Goodharting audit comparing base vs trained evals")
+    p_audit = sub.add_parser("audit", help="Independent AB/BA pairwise audit comparing any two eval JSON files")
     p_audit.add_argument("workspace")
-    p_audit.add_argument("--base-eval", required=True)
-    p_audit.add_argument("--trained-eval", required=True)
+    p_audit.add_argument("--base-eval", required=True, help="First eval JSON (Candidate A)")
+    p_audit.add_argument("--trained-eval", required=True, help="Second eval JSON (Candidate B)")
+    p_audit.add_argument("--backend", choices=["openai", "local"], default="openai")
     p_audit.add_argument("--auditor-model", required=True)
+    p_audit.add_argument("--base-url", default="https://api.openai.com/v1")
+    p_audit.add_argument("--api-key-env", default="OPENAI_API_KEY")
     p_audit.add_argument("--out", default=None)
 
     args = parser.parse_args(argv)
@@ -182,9 +186,16 @@ def main(argv: list[str] | None = None) -> None:
         return
 
     if args.cmd == "audit":
-        from .train_local import run_independent_audit
-
-        res = run_independent_audit(tasks, args.base_eval, args.trained_eval, args.auditor_model, out_path=args.out)
+        res = run_pairwise_audit(
+            tasks,
+            args.base_eval,
+            args.trained_eval,
+            args.auditor_model,
+            backend=args.backend,
+            base_url=args.base_url,
+            api_key_env=args.api_key_env,
+            out_path=args.out,
+        )
         print(json.dumps(res, indent=2, ensure_ascii=False))
 
 

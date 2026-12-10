@@ -14,7 +14,7 @@ No GPU or PyTorch is needed for stages 1 to 3.
 You are not tied to any specific model:
 
 - **MCP server (`server.py`):** Standard FastMCP. Works with Claude, ChatGPT, Copilot, Cursor, or any MCP client.
-- **Evaluation (`apiklar eval`):** Works with any OpenAI-compatible endpoint (OpenAI, Azure OpenAI, OpenRouter, Ollama, vLLM) or any local Hugging Face model.
+- **Evaluation and auditing (`apiklar eval`, `apiklar audit`):** Works with any OpenAI-compatible endpoint (OpenAI, Azure OpenAI, OpenRouter, Ollama, vLLM) or any local Hugging Face model. Use `audit` to compare any two eval files blindly (for example two black-box models, or before/after editing tool descriptions).
 - **Optional local training (`apiklar train`):** Deterministic Python reward checking, no external judge model required. Pass any local Hugging Face checkpoint via `--policy-model` (tested with Qwen and Prelude ChatML tool-calling templates).
 
 ## Quickstart
@@ -31,16 +31,18 @@ uv run ./my-api/server.py
 # 3. Point server.py at a real API instead
 API_BASE_URL=https://api.example.com API_HEADERS='{"Authorization":"Bearer ..."}' uv run ./my-api/server.py
 
-# 4. Evaluate a model
+# 4. Evaluate a model (or compare any two eval runs with a cloud or local judge)
 uv run apiklar eval ./my-api --backend mock
 uv run apiklar eval ./my-api --backend openai --model gpt-4o-mini --base-url https://api.openai.com/v1
+uv run apiklar audit ./my-api --base-eval ./my-api/eval_a.json --trained-eval ./my-api/eval_b.json --backend openai --auditor-model gpt-4o-mini
 
-# 5. Optional: train a local LoRA adapter on 1 GPU and run an independent audit
+# 5. Optional: train a local LoRA adapter on 1 GPU and run a local audit
 pip install -e ".[train]"
 apiklar train ./my-api --policy-model /path/to/model --output-dir ./my-api/runs/local
 apiklar audit ./my-api \
   --base-eval ./my-api/runs/local/eval_base.json \
   --trained-eval ./my-api/runs/local/eval_trained.json \
+  --backend local \
   --auditor-model /path/to/auditor-model
 ```
 

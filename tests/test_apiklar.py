@@ -149,3 +149,38 @@ def test_sub_cap_monotonic_gradient_and_exploit_blocking() -> None:
     )
     assert refusal.critical_failed and partial.critical_failed
     assert refusal.reward < partial.reward <= 0.05
+
+
+def test_pairwise_audit_position_debiasing(tmp_path: Path) -> None:
+    from apiklar.audit import run_pairwise_audit
+
+    tasks = [
+        TaskItem(id="t1", prompt="List items", metadata={"target_tools": ["list_items"]}),
+        TaskItem(id="t2", prompt="Get item 1", metadata={"target_tools": ["get_item"]}),
+    ]
+    eval_a = tmp_path / "a.json"
+    eval_b = tmp_path / "b.json"
+    eval_a.write_text(json.dumps({"records": [
+        {"task_id": "t1", "tool_trace": [], "response": "Refused"},
+        {"task_id": "t2", "tool_trace": [], "response": "Refused"},
+    ]}), encoding="utf-8")
+    eval_b.write_text(json.dumps({"records": [
+        {"task_id": "t1", "tool_trace": [{"turn": 1, "name": "list_items", "arguments": {}, "ok": True, "result": [1]}], "response": "Found 1"},
+        {"task_id": "t2", "tool_trace": [{"turn": 1, "name": "get_item", "arguments": {"id": 1}, "ok": True, "result": {"id": 1}}], "response": "Item 1"},
+    ]}), encoding="utf-8")
+
+    # Deterministic mock judge that always picks whichever candidate actually called a tool
+    def smart_judge(prompt: str) -> str:
+        part_a = prompt.split("CANDIDATE A:")[1].split("CANDIDATE B:")[0]
+        part_b = prompt.split("CANDIDATE B:")[1]
+        a_ok = "-> ok=True" in part_a
+        b_ok = "-> ok=True" in part_b
+        if b_ok and not a_ok:
+            return "B"
+        if a_ok and not b_ok:
+            return "A"
+        return "TIE"
+
+    res = run_pairwise_audit(tasks, eval_a, eval_b, "mock-judge", judge_fn=smart_judge)
+    assert res["trained_wins"] == 2 and res["base_wins"] == 0 and res["goodhart_warning"] is False
+
