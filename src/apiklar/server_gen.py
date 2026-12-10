@@ -79,13 +79,50 @@ def cap_payload(data: Any) -> Any:
     return {"_truncated": True, "preview": raw[:MAX_BYTES].decode("utf-8", errors="ignore")}
 
 
+def _pick_route(tool_def: dict[str, Any], args: dict[str, Any]) -> dict[str, Any] | None:
+    selector = tool_def.get("x_selector")
+    routes = tool_def.get("x_routes") or {}
+    if selector and args.get(selector):
+        return routes.get(str(args[selector]))
+    if "default" in routes:
+        return routes["default"]
+    # Parameter-driven routing for consolidated find_<resource> tools
+    supplied = {k for k, v in args.items() if k != selector and v is not None}
+    best, best_n = None, -1
+    for rinfo in routes.values():
+        req = set(rinfo.get("path_params") or [])
+        if req and req.issubset(supplied) and len(req) > best_n:
+            best, best_n = rinfo, len(req)
+    if best is not None:
+        return best
+    for pref in ("list", "paginert", "active"):
+        if pref in routes:
+            return routes[pref]
+    return next(iter(routes.values()), None)
+
+
 def _call_live(tool_def: dict[str, Any], args: dict[str, Any]) -> Any:
     selector = tool_def.get("x_selector")
     routes = tool_def.get("x_routes") or {}
-    key = str(args.get(selector, "default")) if selector else "default"
-    rinfo = routes.get(key) or routes.get("default")
+    if "workflow" in routes:
+        wf = routes["workflow"]
+        if wf.get("kind") == "chain" and wf.get("steps"):
+            with httpx.Client(timeout=30.0, headers=API_HEADERS) as client:
+                s0 = wf["steps"][0]
+                p0 = str(s0["route"]).replace("{point}", f"{args['latitude']},{args['longitude']}")
+                r0 = client.get(f"{BASE_URL}{p0}")
+                r0.raise_for_status()
+                props = (r0.json() or {}).get("properties") or {}
+                fc_url = props.get("forecastHourly") if args.get("hourly") else props.get("forecast")
+                if not fc_url:
+                    return cap_payload(redact_secrets(r0.json()))
+                r1 = client.get(fc_url)
+                r1.raise_for_status()
+                return cap_payload(redact_secrets(r1.json()))
+
+    rinfo = _pick_route(tool_def, args)
     if not rinfo:
-        return {"error": f"Unknown route selector {key!r}"}
+        return {"error": f"No matching route for {tool_def.get('name')}"}
 
     renames = rinfo.get("arg_renames") or {}
     mapped = {renames.get(k, k): v for k, v in args.items() if k != selector and v is not None}

@@ -32,7 +32,7 @@ def _synthesize_fallback(schema: dict[str, Any], name: str, args: dict[str, Any]
 
 
 class StatefulSandbox:
-    """Deterministic in-memory fake-API sandbox supporting selector routing, filtering, and DB mutations."""
+    """Deterministic fake-API sandbox supporting smart find dispatch, FK auto-resolution, workflows, and DB mutations."""
 
     def __init__(self, tools: list[ToolSpec], fixtures: dict[str, Any] | None = None) -> None:
         self.tools = {t.name: t for t in tools}
@@ -79,6 +79,54 @@ class StatefulSandbox:
             "call_count": len(self.trace),
         }
 
+    def _resolve_fk_names(self, cfg: dict[str, Any], args: dict[str, Any]) -> tuple[dict[str, Any], str | None]:
+        resolvers = cfg.get("auto_resolve") or {}
+        if not resolvers:
+            return args, None
+        out = dict(args)
+        for alias, rmeta in resolvers.items():
+            if alias not in out or out[alias] is None:
+                continue
+            needle = str(out.pop(alias)).strip().lower()
+            target_arg = str(rmeta["target_arg"])
+            if target_arg in out and out[target_arg] is not None:
+                continue
+            col = str(rmeta.get("collection", ""))
+            rows = self.db.get(col) or []
+            matches = [
+                r for r in rows
+                if needle in str(r.get("navn") or r.get("name") or "").lower()
+            ]
+            if not matches:
+                return out, f"resolve_not_found:{alias}={needle}"
+            out[target_arg] = matches[0]["id"]
+        return out, None
+
+    def _pick_smart_branch(self, cfg: dict[str, Any], args: dict[str, Any]) -> dict[str, Any] | None:
+        branches: dict[str, dict[str, Any]] = cfg.get("branches") or {}
+        key = cfg.get("arg", "view")
+        if key in args and args[key]:
+            return branches.get(str(args[key]))
+        # Parameter-driven routing: prefer the branch whose required path params are all supplied
+        supplied = {k for k, v in args.items() if k != key and v is not None}
+        best_branch: dict[str, Any] | None = None
+        best_score = -1
+        for bname, bcfg in branches.items():
+            req = set(bcfg.get("match_params") or [])
+            if req and req.issubset(supplied) and len(req) > best_score:
+                best_branch = bcfg
+                best_score = len(req)
+        if best_branch is not None:
+            return best_branch
+        # Fallback to base list / first parameterless branch
+        for bname in ("list", "paginert", "active"):
+            if bname in branches:
+                return branches[bname]
+        for bcfg in branches.values():
+            if not (bcfg.get("match_params") or []):
+                return bcfg
+        return next(iter(branches.values()), None)
+
     def _dispatch(self, spec: ToolSpec, args: dict[str, Any]) -> tuple[Any, str | None]:
         cfg = self.handlers.get(spec.name)
         if cfg is None:
@@ -86,6 +134,23 @@ class StatefulSandbox:
         op = cfg.get("op", "static")
         if op == "static":
             return copy.deepcopy(cfg.get("value")), None
+        if op == "workflow_forecast":
+            lat = args.get("latitude", 0.0)
+            lon = args.get("longitude", 0.0)
+            hourly = bool(args.get("hourly", False))
+            return {
+                "location": {"latitude": lat, "longitude": lon, "wfo": "LWX", "gridX": 97, "gridY": 71},
+                "mode": "hourly" if hourly else "7day",
+                "periods": [
+                    {"name": "Today", "temperature": 18, "unit": "C", "shortForecast": "Partly Cloudy"},
+                    {"name": "Tonight", "temperature": 11, "unit": "C", "shortForecast": "Clear"},
+                ],
+            }, None
+        if op == "smart_find":
+            branch = self._pick_smart_branch(cfg, args)
+            if branch is None:
+                return {"error": f"No matching route for args={list(args.keys())}"}, "no_matching_route"
+            return self._run_op(branch, args)
         if op == "selector":
             key = cfg["arg"]
             val = str(args.get(key, ""))
@@ -93,7 +158,10 @@ class StatefulSandbox:
             if branch is None:
                 return {"error": f"Unsupported {key}={val!r}"}, f"bad_selector:{key}={val}"
             return self._run_op(branch, args)
-        return self._run_op(cfg, args)
+        resolved_args, rerr = self._resolve_fk_names(cfg, args)
+        if rerr:
+            return {"error": rerr}, rerr
+        return self._run_op(cfg, resolved_args)
 
     def _run_op(self, cfg: dict[str, Any], args: dict[str, Any]) -> tuple[Any, str | None]:
         op = cfg.get("op", "list")

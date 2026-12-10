@@ -35,14 +35,14 @@ def _load_workspace(ws_dir: str | Path) -> tuple[list[ToolSpec], dict[str, Any],
     return tools, fixtures, tasks
 
 
-def init_workspace(spec_path: str | Path, out_dir: str | Path) -> dict[str, Any]:
+def init_workspace(spec_path: str | Path, out_dir: str | Path, keep_resources: list[str] | None = None) -> dict[str, Any]:
     """5-minute single command: OpenAPI -> polished MCP + server.py + fake sandbox + tasks + gate."""
     raw_spec, raw_ops = parse_openapi(spec_path)
     title = str((raw_spec.get("info") or {}).get("title") or Path(spec_path).stem)
     out = Path(out_dir)
     out.mkdir(parents=True, exist_ok=True)
 
-    polished = polish_openapi(raw_ops)
+    polished = polish_openapi(raw_ops, keep_resources=keep_resources)
     fixtures = generate_sandbox_fixtures(polished)
     tasks = generate_benchmark_tasks(polished, fixtures)
     gate = run_anti_goodhart_gate(polished.tools, fixtures, tasks)
@@ -91,6 +91,7 @@ def init_workspace(spec_path: str | Path, out_dir: str | Path) -> dict[str, Any]
         "polished_tools": len(polished.tools),
         "excluded": len(polished.excluded),
         "merged_operations": polished.merged_count,
+        "workflows": len(polished.workflows),
         "confusion_pairs": len(polished.confusion_pairs),
         "sandbox_tables": len(fixtures["collections"]),
         "tasks_total": len(tasks),
@@ -109,6 +110,7 @@ def main(argv: list[str] | None = None) -> None:
     p_init = sub.add_parser("init", help="Swagger/OpenAPI -> clean MCP + server.py + fake sandbox + tasks + gate")
     p_init.add_argument("spec", help="Path to OpenAPI 3.x JSON or YAML file")
     p_init.add_argument("--out", required=True, help="Output workspace directory")
+    p_init.add_argument("--keep", default=None, help="Optional comma-separated resource roots to keep (drop everything else)")
 
     p_eval = sub.add_parser("eval", help="Evaluate any model against the workspace fake sandbox")
     p_eval.add_argument("workspace")
@@ -144,7 +146,8 @@ def main(argv: list[str] | None = None) -> None:
     args = parser.parse_args(argv)
 
     if args.cmd == "init":
-        res = init_workspace(args.spec, args.out)
+        keep = [x.strip() for x in args.keep.split(",") if x.strip()] if args.keep else None
+        res = init_workspace(args.spec, args.out, keep_resources=keep)
         print(json.dumps(res, indent=2, ensure_ascii=False))
         if not res["gate_passed"]:
             raise SystemExit(2)

@@ -115,7 +115,7 @@ def test_five_minute_init_end_to_end(tmp_path: Path) -> None:
     assert summary["gate_passed"] is True
     assert summary["excluded"] == 2  # DELETE + binary download
     assert summary["polished_tools"] < summary["raw_operations"]
-    assert summary["tasks_multiturn"] >= 2
+    assert summary["workflows"] >= 1
 
     # Generated server.py must be valid Python syntax
     compile((ws / "server.py").read_text(encoding="utf-8"), str(ws / "server.py"), "exec")
