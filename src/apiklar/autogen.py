@@ -302,11 +302,10 @@ def generate_benchmark_tasks(polished: PolishResult, fixtures: dict[str, Any]) -
                 )
             continue
 
-        # Smart consolidated find_<resource> tools (generate both general search + by-ID lookup!)
+        # Smart consolidated find_<resource> tools: put BOTH list/search AND by-ID/sub-view tasks in train & eval (disjoint IDs)
         if h.get("op") == "smart_find":
             res_label = t.name.removeprefix("find_").replace("_", " ")
             branches = h.get("branches") or {}
-            # 1) Base list/search call (train)
             add_task(
                 "train",
                 f"Finn og list {res_label} i systemet.",
@@ -315,16 +314,17 @@ def generate_benchmark_tasks(polished: PolishResult, fixtures: dict[str, Any]) -
                 forbidden=sib_map.get(t.name, []),
                 category="consolidated_find",
             )
-            # 2) Specific get_by_id or distinct sub-view (eval!)
             get_branch = next(((bn, bc) for bn, bc in branches.items() if bc.get("op") == "get"), None)
             if get_branch:
                 _, bc = get_branch
                 rows = cols.get(bc["collection"]) or []
-                if len(rows) >= 2:
-                    val = rows[1].get(bc["id_field"])
+                for ri, split in ((0, "train"), (1, "eval")):
+                    if ri >= len(rows):
+                        continue
+                    val = rows[ri].get(bc["id_field"])
                     if val is not None:
                         add_task(
-                            "eval",
+                            split,
                             f"Hent detaljene for {res_label} med {bc['id_arg']} = {val}.",
                             [t.name],
                             [{"name": t.name, "arguments": {bc["id_arg"]: val}}],
@@ -333,17 +333,19 @@ def generate_benchmark_tasks(polished: PolishResult, fixtures: dict[str, Any]) -
                             category="consolidated_find",
                         )
             else:
-                alt = next((bn for bn in branches if bn not in {"list", "paginert"}), None)
-                if alt:
-                    add_task(
-                        "eval",
-                        f"Vis {res_label} med visning «{alt}».",
-                        [t.name],
-                        [{"name": t.name, "arguments": {"view": alt}}],
-                        expected_args={t.name: {"view": alt}},
-                        forbidden=sib_map.get(t.name, []),
-                        category="consolidated_find",
-                    )
+                alts = [bn for bn in branches if bn not in {"list", "paginert"}]
+                if alts:
+                    for ai, split in ((0, "train"), (min(1, len(alts) - 1), "eval")):
+                        alt = alts[ai]
+                        add_task(
+                            split,
+                            f"Vis {res_label} med visning «{alt}».",
+                            [t.name],
+                            [{"name": t.name, "arguments": {"view": alt}}],
+                            expected_args={t.name: {"view": alt}},
+                            forbidden=sib_map.get(t.name, []),
+                            category="consolidated_find",
+                        )
             continue
 
         # Explicit selector tools (reference_data, vedlegg_by_parent)
