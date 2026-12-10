@@ -90,15 +90,17 @@ def _route_variant_key(op: RawOperation, root: str) -> str:
     tail = segs[1:]
     if not tail:
         return "list"
-    parts = []
-    for s in tail:
-        if _is_param_seg(s):
-            parts.append("by_" + _snake(s.replace("{", "").replace("}", "")))
-        else:
-            parts.append(_snake(s))
-    key = "_".join(parts)
-    key = re.sub(r"^by_[a-z0-9_]+$", "get_by_id", key)
-    return key or "list"
+    if len(tail) == 1 and _is_param_seg(tail[0]):
+        return "get_by_id"
+    # Drop leading /{id} when a trailing sub-resource exists (e.g. /{id}/Skjema -> skjema)
+    non_param = [_snake(s) for s in tail if not _is_param_seg(s)]
+    if non_param and _is_param_seg(tail[0]):
+        return "_".join(non_param)
+    parts = [
+        ("by_" + _snake(s.replace("{", "").replace("}", ""))) if _is_param_seg(s) else _snake(s)
+        for s in tail
+    ]
+    return "_".join(parts) or "list"
 
 
 def _consolidate_resource_reads(root: str, ops: list[RawOperation]) -> tuple[ToolSpec, dict[str, Any]]:
@@ -109,27 +111,44 @@ def _consolidate_resource_reads(root: str, ops: list[RawOperation]) -> tuple[Too
     variant_names: list[str] = []
     used_keys: set[str] = set()
 
+    # Unify generic `{id}` path params with a resource-specific ID param (e.g. `arbeidsordreId`) when both appear
+    specific_ids = [
+        p for op in ops for p in op.path_params
+        if p.lower() != "id" and p.lower().endswith("id")
+    ]
+    canonical_id = specific_ids[0] if len(set(specific_ids)) == 1 else None
+
     for op in ops:
         vkey = _route_variant_key(op, root)
         if vkey in used_keys:
-            vkey = _snake(op.op_id)
+            vkey = f"{vkey}_{len(used_keys)}"
         used_keys.add(vkey)
         variant_names.append(vkey)
 
+        renames: dict[str, str] = {}
+        mapped_path_params: list[str] = []
+        for pp in op.path_params:
+            if canonical_id and pp == "id":
+                renames[canonical_id] = "id"
+                mapped_path_params.append(canonical_id)
+            else:
+                mapped_path_params.append(pp)
+
         op_props = (op.input_schema or {}).get("properties") or {}
         for pname, pschema in op_props.items():
-            # Keep consolidated params optional so the dispatcher routes by whichever filters are supplied
-            if pname not in props:
-                props[pname] = dict(pschema)
+            exposed = canonical_id if (canonical_id and pname == "id" and "id" in op.path_params) else pname
+            if exposed not in props:
+                props[exposed] = dict(pschema)
 
         routes[vkey] = {
             "method": op.method,
             "route": op.route,
             "op_id": op.op_id,
-            "path_params": list(op.path_params),
+            "arg_renames": renames,
+            "path_params": mapped_path_params,
             "query_params": list(op.query_params),
             "has_body": op.has_body,
-            "required_params": list((op.input_schema or {}).get("required") or []),
+            "required_params": [canonical_id if (canonical_id and r == "id") else r for r in ((op.input_schema or {}).get("required") or [])],
         }
 
     # Add optional `view` selector so caller can either specify view OR let parameters route automatically
@@ -275,24 +294,32 @@ def _detect_auto_workflows(ops: list[RawOperation], tools: list[ToolSpec]) -> tu
         props = dict((t.input_schema or {}).get("properties") or {})
         own_path_params = set((t.routes.get("default") or {}).get("path_params") or [])
         resolvers: dict[str, dict[str, Any]] = {}
+
+        def _singular_root(w: str) -> str:
+            w = re.sub(r"[^a-z0-9]", "", w.lower())
+            if len(w) > 5 and w.endswith("er"):
+                return w[:-2]
+            if len(w) > 5 and w.endswith("e"):
+                return w[:-1]
+            if len(w) > 5 and w.endswith("s") and not w.endswith(("us", "ss")):
+                return w[:-1]
+            return w
+
+        root_entries = [(_singular_root(lr), lr, lpair) for lr, lpair in lookup_roots.items()]
+        root_entries.sort(key=lambda x: -len(x[0]))
+
         for pname, pschema in list(props.items()):
             if pname in own_path_params:
                 continue
             if pschema.get("type") == "integer" and pname.lower().endswith("id"):
-                stem = re.sub(r"[^a-z0-9]", "", pname[:-2].lower())
-                # Prefer exact/substring match over 5-char prefix match so arbeidsordretype -> arbeidsordretyper
+                stem = _singular_root(pname[:-2])
                 matched = None
-                for lroot, lpair in sorted(lookup_roots.items(), key=lambda kv: -len(kv[0])):
-                    if len(stem) >= 4 and (stem == lroot or stem in lroot or lroot in stem):
-                        matched = (lroot, lpair)
+                for sroot, _lroot, lpair in root_entries:
+                    if len(sroot) >= 4 and (stem == sroot or stem.endswith(sroot)):
+                        matched = lpair
                         break
-                if matched is None:
-                    for lroot, lpair in sorted(lookup_roots.items(), key=lambda kv: -len(kv[0])):
-                        if len(stem) >= 5 and lroot[:5] == stem[:5]:
-                            matched = (lroot, lpair)
-                            break
                 if matched is not None:
-                    _, (ltool, lkind) = matched
+                    ltool, lkind = matched
                     alias = f"{_snake(pname[:-2])}_name"
                     if alias not in props:
                         props[alias] = {
