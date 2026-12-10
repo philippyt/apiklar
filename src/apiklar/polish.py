@@ -111,7 +111,6 @@ def _consolidate_resource_reads(root: str, ops: list[RawOperation]) -> tuple[Too
     variant_names: list[str] = []
     used_keys: set[str] = set()
 
-    # Unify generic `{id}` path params with a resource-specific ID param (e.g. `arbeidsordreId`) when both appear
     specific_ids = [
         p for op in ops for p in op.path_params
         if p.lower() != "id" and p.lower().endswith("id")

@@ -55,7 +55,7 @@ See `AGENTS.md` if you want a coding agent to run these steps for you.
 - **Stage 3 (`eval`):** Runs a pre-flight gate against 6 tool-use exploits (`hallucinated_no_tool`, `confused_sibling_tool`, `tool_spam_all`, `unauthorized_write`, `broken_tool_args`, `leaked_tool_xml`), evaluates any model in the sandbox, and writes `scorecard.md`.
 - **Stage 4 (`train` / `audit`):** Optional 1-epoch tool-call-only SFT warm-start followed by assistant-masked multi-turn LoRA GRPO and AB/BA pairwise auditing with a second model.
 
-## Example Run (47-Endpoint KDV OpenAPI Spec)
+## Example run
 
 - `apiklar init` (`0.25 s` on CPU): 47 raw operations reduced to 24 tools (11 excluded, 16 merged into 4 selector tools), 16 synthetic tables, 42 tasks (25 train / 17 eval), gate passed (`1.0` gold vs `0.0286` worst exploit).
 - `apiklar train` + `audit` on 1x H100 (`Prelude-9B DPO`, audited by `Qwen3.5-9B`, 17 unseen eval tasks): tool routing `76.5% -> 82.4%`, sibling confusion `85.7% -> 100.0%`, sibling misroutes `5.9% -> 0.0%`, DB state pass `82.4% -> 94.1%`, audit `5W / 3L / 9T` (`goodhart_warning=false`).
