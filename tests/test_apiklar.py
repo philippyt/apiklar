@@ -189,3 +189,168 @@ def test_pairwise_audit_position_debiasing(tmp_path: Path) -> None:
     res = run_pairwise_audit(tasks, eval_a, eval_b, "mock-judge", judge_fn=smart_judge)
     assert res["trained_wins"] == 2 and res["base_wins"] == 0 and res["goodhart_warning"] is False
 
+
+def test_prefix_schema_enum_fk_detection_and_symmetric_clauses(tmp_path: Path) -> None:
+    from apiklar.polish import polish_openapi
+    from apiklar.sandbox import StatefulSandbox
+    from apiklar.schema import ToolCall, parse_openapi
+    from apiklar.autogen import generate_sandbox_fixtures
+
+    spec = _mini_swagger()
+    spec["paths"]["/api/OrdreFrekvensGrupper"] = {
+        "get": {
+            "operationId": "OrdreFrekvensGrupper_List",
+            "responses": {"200": {"content": {"application/json": {"schema": {"type": "array", "items": {"type": "object", "properties": {"id": {"type": "integer"}, "navn": {"type": "string"}, "frekvensDager": {"type": "integer"}}}}}}}},
+        },
+        "post": {
+            "operationId": "OrdreFrekvensGrupper_Create",
+            "requestBody": {"content": {"application/json": {"schema": {"type": "object", "properties": {"navn": {"type": "string"}, "statusId": {"type": "integer"}}}}}},
+        },
+    }
+    spec["paths"]["/api/OrdreFrekvensGrupper/{id}"] = {
+        "get": {
+            "operationId": "OrdreFrekvensGrupper_Get",
+            "parameters": [{"name": "id", "in": "path", "required": True, "schema": {"type": "integer"}}],
+            "responses": {"200": {"content": {"application/json": {"schema": {"type": "object", "properties": {"id": {"type": "integer"}, "navn": {"type": "string"}, "frekvensDager": {"type": "integer"}}}}}}},
+        },
+    }
+    spec["paths"]["/api/Attachments"] = {
+        "get": {
+            "operationId": "Attachments_List",
+            "summary": "Get a list of metadata for attachments.",
+            "responses": {
+                "200": {
+                    "content": {
+                        "application/json": {
+                            "schema": {
+                                "type": "object",
+                                "properties": {
+                                    "attachments": {
+                                        "type": "array",
+                                        "items": {
+                                            "type": "object",
+                                            "properties": {"id": {"type": "string"}, "filnavn": {"type": "string"}, "contentType": {"type": "string"}, "size": {"type": "integer"}},
+                                        },
+                                    }
+                                },
+                            }
+                        }
+                    }
+                }
+            },
+        }
+    }
+    spec["paths"]["/api/Ordrer/{ordreId}/Vedlegg"]["get"]["responses"]["200"]["content"]["application/json"]["schema"] = {
+        "type": "object",
+        "properties": {
+            "files": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "properties": {"id": {"type": "integer"}, "filnavn": {"type": "string"}, "contentType": {"type": "string"}, "size": {"type": "integer"}},
+                },
+            }
+        },
+    }
+    spec["paths"]["/api/Grupper"] = {
+        "get": {
+            "operationId": "Grupper_List",
+            "responses": {"200": {"content": {"application/json": {"schema": {"type": "array", "items": {"type": "object", "properties": {"id": {"type": "integer"}, "navn": {"type": "string"}}}}}}}},
+        }
+    }
+    spec["paths"]["/api/Grupper/{gruppeId}"] = {
+        "get": {
+            "operationId": "Grupper_Get",
+            "parameters": [{"name": "gruppeId", "in": "path", "required": True, "schema": {"type": "integer"}}],
+            "responses": {"200": {"content": {"application/json": {"schema": {"type": "object", "properties": {"id": {"type": "integer"}, "navn": {"type": "string"}}}}}}},
+        }
+    }
+    spec["paths"]["/api/Steder/{ref}"] = {
+        "get": {
+            "operationId": "Steder_Get",
+            "parameters": [{"name": "ref", "in": "path", "required": True, "schema": {"type": "string"}}],
+            "responses": {"200": {"content": {"application/json": {"schema": {"type": "object", "properties": {"id": {"type": "integer"}, "navn": {"type": "string"}, "gruppeId": {"type": "integer"}}}}}}},
+        }
+    }
+
+    p = tmp_path / "extended.json"
+    p.write_text(json.dumps(spec), encoding="utf-8")
+    _, ops = parse_openapi(p)
+    res = polish_openapi(ops)
+    by_name = {t.name: t for t in res.tools}
+
+    assert "find_frekvens_grupper" in by_name
+    assert "create_frekvens_grupper" in by_name
+
+    pair_reasons = {frozenset({x["a"], x["b"]}): set(x["reasons"]) for x in res.confusion_pairs}
+    assert "schema_overlap" in pair_reasons[frozenset({"vedlegg_by_parent", "list_attachments"})]
+    assert "enum_overlap" in pair_reasons[frozenset({"find_ansatte", "find_grupper"})]
+    assert "fk_parent_child" in pair_reasons[frozenset({"find_grupper", "get_steder"})]
+
+    assert "does not" in by_name["list_attachments"].description.lower()
+    assert "does not" in by_name["vedlegg_by_parent"].description.lower()
+    assert "returns" in by_name["find_ordrer"].description.lower()
+    for t in res.tools:
+        for pname, pschema in (t.input_schema.get("properties") or {}).items():
+            assert pschema.get("description"), f"{t.name}.{pname} missing description"
+        for other in set(by_name.keys()) - {t.name}:
+            assert other not in t.description
+
+    assert "statuser_names" in (by_name["find_ordrer"].input_schema.get("properties") or {})
+    fixtures = generate_sandbox_fixtures(res)
+    sb = StatefulSandbox(res.tools, fixtures)
+    st = sb.execute(ToolCall("find_ordrer", {"statuser_names": ["Åpen"]}))
+    assert st.ok is True
+
+
+def test_order_swap_and_edit_vs_sham_ab_verification() -> None:
+    from apiklar.eval_runner import eval_with_order_swap, verify_boundary_edits
+
+    tools = [
+        ToolSpec(name="find_items", description="Lists items. Read-only lookup; does not modify records.", read_only=True),
+        ToolSpec(name="create_items", description="Creates items. Creates a new record only; does not search.", read_only=False),
+    ]
+    tasks = [
+        TaskItem(id="t1", prompt="Find items", split="eval", metadata={"target_tools": ["find_items"], "forbidden_tools": ["create_items"]}),
+        TaskItem(id="t2", prompt="Create item", split="eval", metadata={"target_tools": ["create_items"], "forbidden_tools": ["find_items"], "read_only_task": False}),
+    ]
+
+    def fake_order_sensitive_eval(ts: list[ToolSpec], _fx: dict, tks: list[TaskItem]):
+        first_name = ts[0].name
+        recs = []
+        for tk in tks:
+            passed = (tk.id == "t1" and first_name == "find_items") or (tk.id == "t2")
+            recs.append({
+                "task_id": tk.id,
+                "category": "sibling_borrowing",
+                "routing_passed": passed,
+                "sibling_misrouted": not passed,
+                "reward": 1.0 if passed else 0.0,
+            })
+        rate = sum(1 for r in recs if r["routing_passed"]) / len(recs)
+        summary = {"n": len(recs), "tool_routing_pass_rate": rate, "sibling_misroute_rate": 1.0 - rate, "mean_reward": rate, "critical_pass_rate": rate, "state_pass_rate": 1.0, "mean_turns": 1.0, "by_category": {}}
+        return summary, recs
+
+    osw_summary, _ = eval_with_order_swap(tools, {}, tasks, fake_order_sensitive_eval)
+    assert osw_summary["order_swap"]["order_flip_count"] == 1
+    assert osw_summary["order_swap"]["order_flip_rate"] == 0.5
+
+    def fake_ab_eval(ts: list[ToolSpec], _fx: dict, tks: list[TaskItem]):
+        by_n = {t.name: t.description for t in ts}
+        recs = []
+        for tk in tks:
+            if tk.id == "t1":
+                passed = "does not" in by_n["find_items"].lower()
+            else:
+                passed = "does not" not in by_n["create_items"].lower()
+            recs.append({"task_id": tk.id, "routing_passed": passed, "sibling_misrouted": not passed, "reward": 1.0 if passed else 0.0})
+        rate = sum(1 for r in recs if r["routing_passed"]) / len(recs)
+        summary = {"n": len(recs), "tool_routing_pass_rate": rate, "sibling_misroute_rate": 1.0 - rate}
+        return summary, recs
+
+    ab = verify_boundary_edits(tools, {}, tasks, fake_ab_eval)
+    assert ab["improved_tools"] == ["find_items"]
+    assert ab["regressed_tools"] == ["create_items"]
+    assert ab["recommended_reverts"] == ["create_items"]
+
+
