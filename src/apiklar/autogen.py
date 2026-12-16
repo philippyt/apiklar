@@ -425,6 +425,72 @@ def generate_benchmark_tasks(polished: PolishResult, fixtures: dict[str, Any]) -
                 category="routing",
             )
 
+    # Borrowing-word sibling stress tasks (eval): target A while borrowing domain terms from sibling B
+    tools_by_name = {t.name: t for t in polished.tools}
+    seen_borrowing: set[tuple[str, str]] = set()
+    for pair in polished.confusion_pairs:
+        if len(seen_borrowing) >= 8:
+            break
+        a_name, b_name = pair["a"], pair["b"]
+        for target_name, sib_name in ((a_name, b_name), (b_name, a_name)):
+            if len(seen_borrowing) >= 8 or (target_name, sib_name) in seen_borrowing:
+                continue
+            target = tools_by_name.get(target_name)
+            sib = tools_by_name.get(sib_name)
+            if not target or not sib or not target.read_only:
+                continue
+            h = handlers.get(target_name) or {}
+            t_label = target_name.removeprefix("find_").removeprefix("list_").removeprefix("get_").replace("_", " ")
+            s_terms = pair.get("shared_terms") or []
+            cue = s_terms[0].replace("_", " ") if s_terms else sib_name.replace("_", " ")
+            call_args: dict[str, Any] | None = None
+            prompt: str = ""
+            if h.get("op") == "smart_find":
+                call_args = {}
+                prompt = f"Vis en oversikt over {t_label} knyttet til {cue}, kun oppslag."
+            elif h.get("op") == "list" and not ((target.input_schema or {}).get("required") or []):
+                call_args = {}
+                prompt = f"Hent hele listen over {t_label} (inkludert felt som {cue}) på tvers av systemet."
+            elif h.get("op") == "selector" and target.selector:
+                b_items = list((h.get("branches") or {}).items())
+                if b_items:
+                    bval, bcfg = b_items[0]
+                    call_args = {target.selector: bval}
+                    if target.selector == "parent":
+                        rows = cols.get(bcfg.get("collection", "")) or []
+                        match = next((r for r in rows if r.get("parent") == bval), rows[0] if rows else None)
+                        if not match:
+                            continue
+                        call_args["id"] = match.get("parentId", 501)
+                        prompt = f"Hent alle {t_label.replace(' by parent', '')} ({cue}) kun for {bval} med ID {call_args['id']}."
+                    else:
+                        prompt = f"Hent oppslagstabellen for {bval} ({cue}) fra referansedata."
+            elif h.get("op") == "get":
+                rows = cols.get(h.get("collection", "")) or []
+                if rows:
+                    id_field = h.get("id_field", "id")
+                    id_arg = h.get("id_arg", "id")
+                    val = rows[0].get(id_field)
+                    if val is not None:
+                        call_args = {id_arg: val}
+                        prompt = f"Hent ett enkelt oppslag for {t_label} ({cue}) med {id_arg} = {val}."
+            if call_args is None:
+                continue
+            before = len(tasks)
+            add_task(
+                "eval",
+                prompt,
+                [target_name],
+                [{"name": target_name, "arguments": call_args}],
+                expected_args={target_name: call_args} if call_args else None,
+                forbidden=[sib_name] + [x for x in sib_map.get(target_name, []) if x != sib_name],
+                category="sibling_borrowing",
+            )
+            if len(tasks) > before:
+                tasks[-1].metadata["borrowing_sibling"] = sib_name
+                tasks[-1].metadata["confusion_pair"] = sorted([target_name, sib_name])
+                seen_borrowing.add((target_name, sib_name))
+
     return tasks
 
 

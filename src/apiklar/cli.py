@@ -9,8 +9,14 @@ import yaml
 
 from .audit import run_pairwise_audit
 from .autogen import generate_benchmark_tasks, generate_sandbox_fixtures
-from .eval_runner import eval_with_mock_gold, eval_with_openai_api, write_scorecard
-from .polish import polish_openapi
+from .eval_runner import (
+    eval_with_mock_gold,
+    eval_with_openai_api,
+    eval_with_order_swap,
+    verify_boundary_edits,
+    write_scorecard,
+)
+from .polish import PolishResult, llm_polish_descriptions, polish_openapi
 from .schema import TaskItem, ToolSpec, parse_openapi
 from .server_gen import write_mcp_server
 from .verify import run_anti_goodhart_gate
@@ -35,7 +41,14 @@ def _load_workspace(ws_dir: str | Path) -> tuple[list[ToolSpec], dict[str, Any],
     return tools, fixtures, tasks
 
 
-def init_workspace(spec_path: str | Path, out_dir: str | Path, keep_resources: list[str] | None = None) -> dict[str, Any]:
+def init_workspace(
+    spec_path: str | Path,
+    out_dir: str | Path,
+    keep_resources: list[str] | None = None,
+    polish_llm: str | None = None,
+    base_url: str = "https://api.openai.com/v1",
+    api_key_env: str = "OPENAI_API_KEY",
+) -> dict[str, Any]:
     """5-minute single command: OpenAPI -> polished MCP + server.py + fake sandbox + tasks + gate."""
     raw_spec, raw_ops = parse_openapi(spec_path)
     title = str((raw_spec.get("info") or {}).get("title") or Path(spec_path).stem)
@@ -43,6 +56,23 @@ def init_workspace(spec_path: str | Path, out_dir: str | Path, keep_resources: l
     out.mkdir(parents=True, exist_ok=True)
 
     polished = polish_openapi(raw_ops, keep_resources=keep_resources)
+    if polish_llm:
+        rewritten = llm_polish_descriptions(
+            polished.tools,
+            polished.confusion_pairs,
+            model=polish_llm,
+            base_url=base_url,
+            api_key_env=api_key_env,
+        )
+        polished = PolishResult(
+            tools=rewritten,
+            plan=polished.plan,
+            confusion_pairs=polished.confusion_pairs,
+            excluded=polished.excluded,
+            workflows=polished.workflows,
+            merged_count=polished.merged_count,
+            raw_count=polished.raw_count,
+        )
     fixtures = generate_sandbox_fixtures(polished)
     tasks = generate_benchmark_tasks(polished, fixtures)
     gate = run_anti_goodhart_gate(polished.tools, fixtures, tasks)
@@ -61,9 +91,9 @@ def init_workspace(spec_path: str | Path, out_dir: str | Path, keep_resources: l
     n_eval = sum(1 for t in tasks if t.split == "eval")
     n_mt = sum(1 for t in tasks if t.metadata.get("require_lookup_before_target"))
     summary_md = "\n".join([
-        f"# {title} — AI-Ready Workspace (`apiklar`)",
+        f"# {title}: AI-Ready Workspace (`apiklar`)",
         "",
-        f"- **Raw OpenAPI operations:** `{polished.raw_count}` → **`{len(polished.tools)}` polished MCP tools** (`{len(polished.excluded)}` excluded, `{polished.merged_count}` merged into `{len(polished.plan['tools'])}` selector tools)",
+        f"- **Raw OpenAPI operations:** `{polished.raw_count}` -> **`{len(polished.tools)}` polished MCP tools** (`{len(polished.excluded)}` excluded, `{polished.merged_count}` merged into `{len(polished.plan['tools'])}` selector tools)",
         f"- **Detected confusion boundaries:** `{len(polished.confusion_pairs)}` sibling pairs",
         f"- **Auto-generated fake sandbox:** `{len(fixtures['collections'])}` relational tables, zero real customer data",
         f"- **Auto-generated benchmark:** `{len(tasks)}` verified tasks (`{n_train}` train / `{n_eval}` eval, `{n_mt}` multi-turn lookup-first)",
@@ -71,14 +101,14 @@ def init_workspace(spec_path: str | Path, out_dir: str | Path, keep_resources: l
         "",
         "## Next Commands",
         "```bash",
-        "# 1. Run the offline MCP server right now (no API keys needed!)",
+        "# 1. Run the offline MCP server right now (no API keys needed)",
         f"uv run {out / 'server.py'}",
         "",
         "# 2. Score any model (OpenAI, OpenRouter, Ollama, vLLM, or local HF)",
         f"apiklar eval {out} --backend mock",
-        f"apiklar eval {out} --backend openai --model gpt-5.6-luna",
+        f"apiklar eval {out} --backend openai --model gpt-5.6-luna --order-swap --verify-edits",
         "",
-        "# 3. Optional: train a private local Nordic/open-weights LoRA adapter (1 GPU)",
+        "# 3. Optional: train a private local open-weights LoRA adapter (1 GPU)",
         f"apiklar train {out} --policy-model /path/to/model --output-dir {out / 'runs' / 'local'}",
         "```",
     ])
@@ -111,6 +141,9 @@ def main(argv: list[str] | None = None) -> None:
     p_init.add_argument("spec", help="Path to OpenAPI 3.x JSON or YAML file")
     p_init.add_argument("--out", required=True, help="Output workspace directory")
     p_init.add_argument("--keep", default=None, help="Optional comma-separated resource roots to keep (drop everything else)")
+    p_init.add_argument("--polish-llm", default=None, help="Optional OpenAI-compatible model to rewrite descriptions into plain English")
+    p_init.add_argument("--base-url", default="https://api.openai.com/v1")
+    p_init.add_argument("--api-key-env", default="OPENAI_API_KEY")
 
     p_eval = sub.add_parser("eval", help="Evaluate any model against the workspace fake sandbox")
     p_eval.add_argument("workspace")
@@ -120,6 +153,8 @@ def main(argv: list[str] | None = None) -> None:
     p_eval.add_argument("--api-key-env", default="OPENAI_API_KEY")
     p_eval.add_argument("--adapter", default=None, help="Optional LoRA adapter dir for --backend local")
     p_eval.add_argument("--split", default="eval")
+    p_eval.add_argument("--order-swap", action="store_true", help="Also run with reversed tool order to measure distractor-first sensitivity")
+    p_eval.add_argument("--verify-edits", action="store_true", help="Run sham vs boundary-clause A/B check per tool")
     p_eval.add_argument("--out", default=None)
 
     p_train = sub.add_parser("train", help="Optional Stage 4: SFT warm-start + multi-turn LoRA GRPO on 1 GPU")
@@ -147,7 +182,14 @@ def main(argv: list[str] | None = None) -> None:
 
     if args.cmd == "init":
         keep = [x.strip() for x in args.keep.split(",") if x.strip()] if args.keep else None
-        res = init_workspace(args.spec, args.out, keep_resources=keep)
+        res = init_workspace(
+            args.spec,
+            args.out,
+            keep_resources=keep,
+            polish_llm=args.polish_llm,
+            base_url=args.base_url,
+            api_key_env=args.api_key_env,
+        )
         print(json.dumps(res, indent=2, ensure_ascii=False))
         if not res["gate_passed"]:
             raise SystemExit(2)
@@ -159,16 +201,31 @@ def main(argv: list[str] | None = None) -> None:
     if args.cmd == "eval":
         split_tasks = [t for t in tasks if t.split == args.split] or tasks
         if args.backend == "mock":
-            summary, recs = eval_with_mock_gold(tools, fixtures, split_tasks)
+            def _run_eval(ts: list[ToolSpec], fx: dict[str, Any], tks: list[TaskItem]) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+                return eval_with_mock_gold(ts, fx, tks)
         elif args.backend == "openai":
-            summary, recs = eval_with_openai_api(tools, fixtures, split_tasks, model=args.model, base_url=args.base_url, api_key_env=args.api_key_env)
+            def _run_eval(ts: list[ToolSpec], fx: dict[str, Any], tks: list[TaskItem]) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+                return eval_with_openai_api(ts, fx, tks, model=args.model, base_url=args.base_url, api_key_env=args.api_key_env)
         else:
             from .train_local import eval_local_checkpoint
 
-            summary, recs = eval_local_checkpoint(tools, fixtures, split_tasks, model_path=args.model, adapter_dir=args.adapter)
+            def _run_eval(ts: list[ToolSpec], fx: dict[str, Any], tks: list[TaskItem]) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+                return eval_local_checkpoint(ts, fx, tks, model_path=args.model, adapter_dir=args.adapter)
+
+        if args.order_swap:
+            summary, recs = eval_with_order_swap(tools, fixtures, split_tasks, _run_eval)
+        else:
+            summary, recs = _run_eval(tools, fixtures, split_tasks)
+
+        edit_ab = None
+        if args.verify_edits:
+            edit_ab = verify_boundary_edits(tools, fixtures, split_tasks, _run_eval)
+            (ws / "edit_ab_report.json").write_text(json.dumps(edit_ab, indent=2, ensure_ascii=False), encoding="utf-8")
+            summary = {**summary, "edit_ab": edit_ab}
+
         out_json = Path(args.out) if args.out else (ws / f"eval_{args.backend}.json")
         out_json.write_text(json.dumps({"summary": summary, "records": recs}, indent=2, ensure_ascii=False), encoding="utf-8")
-        write_scorecard(ws / "scorecard.md", f"{ws.name} ({args.backend}:{args.model})", summary, recs)
+        write_scorecard(ws / "scorecard.md", f"{ws.name} ({args.backend}:{args.model})", summary, recs, edit_ab=edit_ab)
         print(json.dumps(summary, indent=2, ensure_ascii=False))
         return
 

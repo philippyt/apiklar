@@ -3,9 +3,11 @@ from __future__ import annotations
 import json
 import os
 import urllib.request
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
+from .polish import strip_boundary_clause
 from .sandbox import StatefulSandbox
 from .schema import TaskItem, ToolCall, ToolSpec, parse_tool_calls, strip_thinking
 from .verify import TrajectoryScore, score_trajectory
@@ -170,10 +172,98 @@ def _summarize_scores(scores: list[TrajectoryScore], records: list[dict[str, Any
     }
 
 
-def write_scorecard(out_path: str | Path, title: str, summary: dict[str, Any], records: list[dict[str, Any]]) -> None:
+def eval_with_order_swap(
+    tools: list[ToolSpec],
+    fixtures: dict[str, Any],
+    tasks: list[TaskItem],
+    eval_fn: Callable[[list[ToolSpec], dict[str, Any], list[TaskItem]], tuple[dict[str, Any], list[dict[str, Any]]]],
+) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    """Run eval in default and reversed tool order to measure distractor-first order sensitivity."""
+    fwd_summary, fwd_recs = eval_fn(tools, fixtures, tasks)
+    rev_summary, rev_recs = eval_fn(list(reversed(tools)), fixtures, tasks)
+    by_id = {r["task_id"]: r for r in rev_recs}
+    flips = 0
+    for r in fwd_recs:
+        rev = by_id.get(r["task_id"])
+        if rev and bool(r["routing_passed"]) != bool(rev["routing_passed"]):
+            flips += 1
+    n = max(len(fwd_recs), 1)
+    summary = {
+        **fwd_summary,
+        "order_swap": {
+            "reversed_routing_pass_rate": rev_summary["tool_routing_pass_rate"],
+            "reversed_sibling_misroute_rate": rev_summary["sibling_misroute_rate"],
+            "order_flip_count": flips,
+            "order_flip_rate": round(flips / n, 4),
+        },
+    }
+    return summary, fwd_recs
+
+
+def verify_boundary_edits(
+    tools: list[ToolSpec],
+    fixtures: dict[str, Any],
+    tasks: list[TaskItem],
+    eval_fn: Callable[[list[ToolSpec], dict[str, Any], list[TaskItem]], tuple[dict[str, Any], list[dict[str, Any]]]],
+) -> dict[str, Any]:
+    """Compare boundary-clause tool descriptions against sham descriptions (clauses stripped) on the target model."""
+    sham_tools = [
+        ToolSpec(
+            name=t.name,
+            description=strip_boundary_clause(t.description),
+            input_schema=t.input_schema,
+            output_schema=t.output_schema,
+            read_only=t.read_only,
+            destructive=t.destructive,
+            idempotent=t.idempotent,
+            selector=t.selector,
+            routes=t.routes,
+        )
+        for t in tools
+    ]
+    sham_summary, sham_recs = eval_fn(sham_tools, fixtures, tasks)
+    pol_summary, pol_recs = eval_fn(tools, fixtures, tasks)
+
+    task_by_id = {t.id: t for t in tasks}
+    sham_by_id = {r["task_id"]: r for r in sham_recs}
+    per_tool: dict[str, dict[str, int]] = {}
+    for pr in pol_recs:
+        tid = pr["task_id"]
+        sr = sham_by_id.get(tid)
+        t_targets = (task_by_id.get(tid).metadata.get("target_tools") if tid in task_by_id else None) or []
+        tkey = str(t_targets[-1]) if t_targets else "unknown"
+        bucket = per_tool.setdefault(tkey, {"tasks": 0, "sham_pass": 0, "polished_pass": 0})
+        bucket["tasks"] += 1
+        if sr and sr["routing_passed"]:
+            bucket["sham_pass"] += 1
+        if pr["routing_passed"]:
+            bucket["polished_pass"] += 1
+
+    improved = sorted(k for k, v in per_tool.items() if v["polished_pass"] > v["sham_pass"])
+    regressed = sorted(k for k, v in per_tool.items() if v["polished_pass"] < v["sham_pass"])
+    return {
+        "sham_routing_pass_rate": sham_summary["tool_routing_pass_rate"],
+        "polished_routing_pass_rate": pol_summary["tool_routing_pass_rate"],
+        "routing_delta": round(pol_summary["tool_routing_pass_rate"] - sham_summary["tool_routing_pass_rate"], 4),
+        "sham_misroute_rate": sham_summary["sibling_misroute_rate"],
+        "polished_misroute_rate": pol_summary["sibling_misroute_rate"],
+        "improved_tools": improved,
+        "regressed_tools": regressed,
+        "recommended_reverts": regressed,
+        "per_tool": per_tool,
+    }
+
+
+def write_scorecard(
+    out_path: str | Path,
+    title: str,
+    summary: dict[str, Any],
+    records: list[dict[str, Any]],
+    edit_ab: dict[str, Any] | None = None,
+) -> None:
     """Write a concise Markdown scorecard suitable for humans and PR reviews."""
     lines = [
-        f"# API-Klar Scorecard — {title}",
+        f"# API-Klar Scorecard: {title}",
         "",
         "| Metric | Value |",
         "|---|---:|",
@@ -183,18 +273,36 @@ def write_scorecard(out_path: str | Path, title: str, summary: dict[str, Any], r
         f"| DB state integrity pass | `{summary['state_pass_rate']*100:.1f}%` |",
         f"| Full pass rate (routing + state + grounded reply) | **`{summary['critical_pass_rate']*100:.1f}%`** |",
         f"| Mean composite reward | `{summary['mean_reward']:.4f}` |",
+    ]
+    if summary.get("order_swap"):
+        osw = summary["order_swap"]
+        lines.extend([
+            f"| Reversed tool-order routing pass | `{osw['reversed_routing_pass_rate']*100:.1f}%` |",
+            f"| Order-flip rate | `{osw['order_flip_rate']*100:.1f}%` (`{osw['order_flip_count']}` flips) |",
+        ])
+    lines.extend([
         "",
         "## Breakdown by Category",
         "",
         "| Category | Tasks | Tool Routing | Mean Reward |",
         "|---|---:|---:|---:|",
-    ]
+    ])
     for cat, stats in (summary.get("by_category") or {}).items():
         lines.append(f"| `{cat}` | {stats['n']} | `{stats['routing_pass_rate']*100:.1f}%` | `{stats['mean_reward']:.3f}` |")
+    if edit_ab:
+        lines.extend([
+            "",
+            "## Edit vs Sham A/B Check",
+            "",
+            f"- Sham routing pass: `{edit_ab['sham_routing_pass_rate']*100:.1f}%`",
+            f"- Polished (boundary clauses) routing pass: `{edit_ab['polished_routing_pass_rate']*100:.1f}%` (delta `{edit_ab['routing_delta']*100:+.1f} pp`)",
+            f"- Improved tools: `{edit_ab['improved_tools']}`",
+            f"- Regressed tools (consider reverting clause): `{edit_ab['regressed_tools']}`",
+        ])
     failures = [r for r in records if r["critical_failed"]]
     if failures:
         lines.extend(["", f"## Failures ({len(failures)})", ""])
         for r in failures[:10]:
             calls = [c["name"] for c in r["tool_trace"]]
-            lines.append(f"- **`{r['task_id']}`** ({r['category']}): called `{calls}` — {r['checks']['tool_routing']['detail']}")
+            lines.append(f"- **`{r['task_id']}`** ({r['category']}): called `{calls}` ({r['checks']['tool_routing']['detail']})")
     Path(out_path).write_text("\n".join(lines) + "\n", encoding="utf-8")
