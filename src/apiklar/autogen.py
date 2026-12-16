@@ -84,6 +84,8 @@ def _build_filter_map(arg_props: dict[str, Any], row_keys: list[str]) -> dict[st
     fmap: dict[str, str] = {}
     norm_rows = {_norm(k): k for k in row_keys}
     for arg in arg_props:
+        if arg.endswith(("_name", "_names")):
+            continue
         na = _norm(arg)
         if na in norm_rows:
             fmap[arg] = norm_rows[na]
@@ -192,6 +194,15 @@ def generate_sandbox_fixtures(polished: PolishResult) -> dict[str, Any]:
                         bcfg["count_only"] = True
                     elif "geo" in vlow:
                         bcfg["geojson"] = True
+                    raw_res = dict(rinfo.get("auto_resolve") or {})
+                    if raw_res:
+                        wired_res = {}
+                        for alias, rm in raw_res.items():
+                            lcol = _norm(str(rm.get("collection") or rm.get("lookup_kind") or str(rm.get("lookup_tool", "")).removeprefix("find_").removeprefix("list_").removeprefix("get_")))
+                            if lcol in collections:
+                                wired_res[alias] = {**rm, "collection": lcol}
+                        if wired_res:
+                            bcfg["auto_resolve"] = wired_res
                 branches[val] = bcfg
             handlers[t.name] = {"op": "smart_find" if is_smart else "selector", "arg": t.selector, "branches": branches}
             continue
@@ -205,8 +216,7 @@ def generate_sandbox_fixtures(polished: PolishResult) -> dict[str, Any]:
             raw_res = dict(rinfo.get("auto_resolve") or {})
             wired_res = {}
             for alias, rm in raw_res.items():
-                lkind = rm.get("lookup_kind")
-                lcol = _norm(lkind) if lkind else _norm(str(rm.get("lookup_tool", "")).removeprefix("find_").removeprefix("list_"))
+                lcol = _norm(str(rm.get("collection") or rm.get("lookup_kind") or str(rm.get("lookup_tool", "")).removeprefix("find_").removeprefix("list_").removeprefix("get_")))
                 if lcol in collections:
                     wired_res[alias] = {**rm, "collection": lcol}
             hcfg: dict[str, Any] = (

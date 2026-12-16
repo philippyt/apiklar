@@ -87,19 +87,36 @@ class StatefulSandbox:
         for alias, rmeta in resolvers.items():
             if alias not in out or out[alias] is None:
                 continue
-            needle = str(out.pop(alias)).strip().lower()
+            raw_val = out.pop(alias)
             target_arg = str(rmeta["target_arg"])
             if target_arg in out and out[target_arg] is not None:
                 continue
             col = str(rmeta.get("collection", ""))
             rows = self.db.get(col) or []
-            matches = [
-                r for r in rows
-                if needle in str(r.get("navn") or r.get("name") or "").lower()
-            ]
-            if not matches:
-                return out, f"resolve_not_found:{alias}={needle}"
-            out[target_arg] = matches[0]["id"]
+            if rmeta.get("is_list") or isinstance(raw_val, list):
+                needles = raw_val if isinstance(raw_val, list) else [raw_val]
+                resolved_ids: list[Any] = []
+                for item in needles:
+                    needle = str(item).strip().lower()
+                    if not needle:
+                        continue
+                    matches = [
+                        r for r in rows
+                        if needle in str(r.get("navn") or r.get("name") or "").lower()
+                    ]
+                    if not matches:
+                        return out, f"resolve_not_found:{alias}={needle}"
+                    resolved_ids.append(matches[0]["id"])
+                out[target_arg] = resolved_ids
+            else:
+                needle = str(raw_val).strip().lower()
+                matches = [
+                    r for r in rows
+                    if needle in str(r.get("navn") or r.get("name") or "").lower()
+                ]
+                if not matches:
+                    return out, f"resolve_not_found:{alias}={needle}"
+                out[target_arg] = matches[0]["id"]
         return out, None
 
     def _pick_smart_branch(self, cfg: dict[str, Any], args: dict[str, Any]) -> dict[str, Any] | None:
@@ -150,7 +167,10 @@ class StatefulSandbox:
             branch = self._pick_smart_branch(cfg, args)
             if branch is None:
                 return {"error": f"No matching route for args={list(args.keys())}"}, "no_matching_route"
-            return self._run_op(branch, args)
+            resolved_args, rerr = self._resolve_fk_names(branch, args)
+            if rerr:
+                return {"error": rerr}, rerr
+            return self._run_op(branch, resolved_args)
         if op == "selector":
             key = cfg["arg"]
             val = str(args.get(key, ""))
