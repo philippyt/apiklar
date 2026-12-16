@@ -64,9 +64,9 @@ def _singular_root(w: str) -> str:
         return w[:-3]
     if len(w) > 5 and w.endswith("er"):
         return w[:-2]
-    if len(w) > 5 and w.endswith("e"):
+    if len(w) >= 5 and w.endswith("e"):
         return w[:-1]
-    if len(w) > 5 and w.endswith("s") and not w.endswith(("us", "ss")):
+    if len(w) >= 5 and w.endswith("s") and not w.endswith(("us", "ss")):
         return w[:-1]
     return w
 
@@ -358,7 +358,7 @@ def _disambiguate_long_prefixes(
         roots.sort(key=lambda x: len(x[0]))
         for short_root, short_t in roots:
             stem = _singular_root(short_root)
-            if len(stem) < 5:
+            if len(stem) < 4:
                 continue
             for long_root, long_t in roots:
                 if long_t.name == short_t.name or long_t.name in renames:
