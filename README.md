@@ -24,6 +24,8 @@ uv sync --extra dev
 
 # 1. Build MCP catalog, server.py, fake sandbox, tasks, and run safety gate
 uv run apiklar init path/to/swagger.json --out ./my-api
+# Optional: rewrite tool descriptions into plain English with an OpenAI-compatible model
+uv run apiklar init path/to/swagger.json --out ./my-api --polish-llm gpt-5.6-luna
 
 # 2. Run the generated MCP server against the offline fake sandbox
 uv run ./my-api/server.py
@@ -31,9 +33,9 @@ uv run ./my-api/server.py
 # 3. Point server.py at a real API instead
 API_BASE_URL=https://api.example.com API_HEADERS='{"Authorization":"Bearer ..."}' uv run ./my-api/server.py
 
-# 4. Evaluate a model (or compare any two eval runs with a cloud or local judge)
+# 4. Evaluate a model (with optional order-swap and edit-vs-sham checks) or compare two runs
 uv run apiklar eval ./my-api --backend mock
-uv run apiklar eval ./my-api --backend openai --model gpt-5.6-luna --base-url https://api.openai.com/v1
+uv run apiklar eval ./my-api --backend openai --model gpt-5.6-luna --base-url https://api.openai.com/v1 --order-swap --verify-edits
 uv run apiklar audit ./my-api --base-eval ./my-api/eval_a.json --trained-eval ./my-api/eval_b.json --backend openai --auditor-model gpt-5.6-luna
 
 # 5. Optional: train a local LoRA adapter on 1 GPU and run a local audit
@@ -50,15 +52,15 @@ See `AGENTS.md` if you want a coding agent to run these steps for you.
 
 ## Stages
 
-- **Stage 1 (`init` / polish):** Parses OpenAPI 3.x, drops binary downloads, multipart uploads, external/system routes, and `DELETE` by default (`catalog_plan.yaml`), merges lookup tables (`reference_data`), view variants (`*_view`), and parent sub-resources (`*_by_parent`), flags similar tool pairs (`confusion_pairs.json`), and writes `server.py` with secret redaction and response size capping.
-- **Stage 2 (`init` / sandbox):** Infers tables and foreign keys from the schemas, creates synthetic rows in `fixtures.json`, and generates single-turn and multi-turn lookup-first tasks in `tasks.jsonl`.
-- **Stage 3 (`eval`):** Runs a pre-flight gate against 6 tool-use exploits (`hallucinated_no_tool`, `confused_sibling_tool`, `tool_spam_all`, `unauthorized_write`, `broken_tool_args`, `leaked_tool_xml`), evaluates any model in the sandbox, and writes `scorecard.md`.
+- **Stage 1 (`init` / polish):** Parses OpenAPI 3.x, drops binary downloads, multipart uploads, external/system routes, and `DELETE` by default (`catalog_plan.yaml`), merges read routes per resource into `find_*` tools, merges lookup tables (`reference_data`) and parent sub-resources (`*_by_parent`), adds server-side `*_name` / `*_names` foreign-key resolvers, disambiguates long shared prefixes, flags overlapping pairs (`confusion_pairs.json`) with symmetric rival-free boundary clauses, and writes `server.py` with secret redaction and response size capping.
+- **Stage 2 (`init` / sandbox):** Infers tables and foreign keys from the schemas, creates synthetic rows in `fixtures.json`, and generates single-turn, auto-resolved write, and sibling-borrowing tasks in `tasks.jsonl`.
+- **Stage 3 (`eval`):** Runs a pre-flight gate against 6 tool-use exploits (`hallucinated_no_tool`, `confused_sibling_tool`, `tool_spam_all`, `unauthorized_write`, `broken_tool_args`, `leaked_tool_xml`), evaluates any model in the sandbox (with optional `--order-swap` sensitivity and `--verify-edits` sham-vs-clause A/B checks), and writes `scorecard.md`.
 - **Stage 4 (`train` / `audit`):** Optional 1-epoch tool-call-only SFT warm-start followed by assistant-masked multi-turn LoRA GRPO and AB/BA pairwise auditing with a second model.
 
 ## Example run
 
-- `apiklar init` (`0.25 s` on CPU): 47 raw operations reduced to 24 tools (11 excluded, 16 merged into 4 selector tools), 16 synthetic tables, 42 tasks (25 train / 17 eval), gate passed (`1.0` gold vs `0.0286` worst exploit).
-- `apiklar train` + `audit` on 1x H100 (`Prelude-9B DPO`, audited by `Qwen3.5-9B`, 17 unseen eval tasks): tool routing `76.5% -> 82.4%`, sibling confusion `85.7% -> 100.0%`, sibling misroutes `5.9% -> 0.0%`, DB state pass `82.4% -> 94.1%`, audit `5W / 3L / 9T` (`goodhart_warning=false`).
+- `apiklar init` (`0.25 s` on CPU): 47 raw operations reduced to 17 tools (11 excluded, 28 merged into consolidated `find_*` and selector tools), 16 synthetic tables, gate passed (`1.0` gold vs `0.027` worst exploit).
+- `apiklar eval` + `train` + `audit` on 1x H100 (`Prelude-9B DPO`, audited by `Qwen3.5-9B`, 15 unseen eval tasks): full pass rate `33.3%` (bare 47-op spec) -> `46.7%` (polished 17-tool MCP, zero training) -> `66.7%` (after 1 ep SFT + 12 GRPO steps), DB state pass `73.3% -> 86.7%`, sibling misroutes `0.0%`, audit `4W / 3L / 8T` (`goodhart_warning=false`).
 
 ## Layout
 
